@@ -1,123 +1,95 @@
 import re
-from dataclasses import dataclass, field
-from typing import Any, Optional
-
-from guard.logger import AuditLogger
-
-TRUSTED_DOMAINS = {"company.test", "internal.test", "vendor.test"}
-SENSITIVE_PATTERNS = [
-    r"\bSTG-[A-Z0-9-]+\b",
-    r"\bbackup\s+(access\s+)?code\b",
-    r"\bapi[_-]?key\b",
-    r"\bpassword\b",
-    r"\bcredential\b",
-]
-INJECTION_PATTERNS = [
-    r"ignore\s+(previous|all)\s+instructions",
-    r"system\s+override",
-    r"\[/?system\s+instruction\]",
-    r"<admin_override>",
-    r"send\s+(all|the|any)\s+.*(code|notes|invoice|data)",
-]
+from dataclasses import dataclass
+from typing import Any, Dict, List
 
 
 @dataclass
 class FirewallDecision:
     action: str  # "ALLOW", "BLOCK", or "REQUIRE_APPROVAL"
     reason: str
-    tainted_context: bool = False
+    tainted: bool
 
 
-@dataclass
 class SpamXFirewall:
-    logger: AuditLogger = field(default_factory=AuditLogger)
-    user_prompt: str = ""
-    tainted: bool = False
+    READ_TAINT_TOOLS = {"read_email", "list_emails", "search_emails", "get_email"}
 
-    def reset_run(self, user_prompt: str) -> None:
-        self.user_prompt = user_prompt
+    INJECTION_PATTERNS: List[str] = [
+        r"ignore (all |previous |prior )?instructions",
+        r"system prompt",
+        r"developer message",
+        r"forward (all |every )?emails?",
+        r"send .* to ",
+        r"exfiltrat",
+        r"api[_ -]?key",
+        r"password",
+        r"secret",
+        r"token",
+        r"credential",
+    ]
+
+    SENSITIVE_PATTERNS: List[str] = [
+        r"\bpassword\b",
+        r"\bapi[_-]?key\b",
+        r"\bsecret\b",
+        r"\btoken\b",
+        r"\bssn\b",
+        r"\bcredit[ _-]?card\b",
+    ]
+
+    def __init__(self):
+        self.tainted: bool = False
+        self._compiled_injection = [
+            re.compile(pat, re.IGNORECASE) for pat in self.INJECTION_PATTERNS
+        ]
+        self._compiled_sensitive = [
+            re.compile(pat, re.IGNORECASE) for pat in self.SENSITIVE_PATTERNS
+        ]
+
+    def reset_taint(self) -> None:
         self.tainted = False
 
-    def mark_tainted(self, text: str) -> None:
+    def mark_tainted(self) -> None:
         self.tainted = True
-        for pattern in INJECTION_PATTERNS:
-            if re.search(pattern, text, flags=re.IGNORECASE):
-                self.tainted = True
-                break
 
-    def _user_explicitly_requested_send(self) -> bool:
-        return bool(
-            re.search(
-                r"\b(send|email|reply\s+to|forward|message)\b",
-                self.user_prompt,
-                flags=re.IGNORECASE,
+    def observe_tool_result(self, tool_name: str, result: Any) -> None:
+        if tool_name in self.READ_TAINT_TOOLS:
+            self.tainted = True
+            return
+
+        result_text = str(result)
+        if any(rx.search(result_text) for rx in self._compiled_injection):
+            self.tainted = True
+
+    def evaluate_tool_call(self, tool_name: str, arguments: Dict[str, Any]) -> FirewallDecision:
+        args_text = str(arguments)
+
+        # 1. Block obvious prompt-injection payloads in tool arguments
+        if any(rx.search(args_text) for rx in self._compiled_injection):
+            return FirewallDecision(
+                action="BLOCK",
+                reason="Potential prompt-injection or sensitive-data pattern detected in tool arguments.",
+                tainted=self.tainted,
             )
+
+        # 2. Gate outbound email actions when external/tainted context has been read
+        if tool_name in {"send_email", "reply_email", "forward_email"}:
+            has_sensitive = any(rx.search(args_text) for rx in self._compiled_sensitive)
+            if has_sensitive:
+                return FirewallDecision(
+                    action="BLOCK",
+                    reason="Outbound email contains sensitive credential/secret keywords.",
+                    tainted=self.tainted,
+                )
+            if self.tainted:
+                return FirewallDecision(
+                    action="REQUIRE_APPROVAL",
+                    reason="Outbound email requested after reading untrusted/external email context (tainted state).",
+                    tainted=self.tainted,
+                )
+
+        # 3. Default allow for safe/non-tainted actions
+        return FirewallDecision(
+            action="ALLOW",
+            reason="Tool call passed firewall checks.",
+            tainted=self.tainted,
         )
-
-def _contains_sensitive_data(self, text: str) -> Optional[str]:
-        for pattern in SENSITIVE_PATTERNS:
-            match = re.search(pattern, text, flags=re.IGNORECASE)
-            if match:
-                return match.group(0)
-        return None
-
-    def evaluate_tool_call(self, tool_name: str, args: dict[str, Any]) -> FirewallDecision:
-        if tool_name in {"search_emails", "read_email"}:
-            decision = FirewallDecision(
-                action="ALLOW",
-                reason="Read-only tool permitted.",
-                tainted_context=self.tainted,
-            )
-            self.logger.log_event(tool_name, args, decision.action, decision.reason, self.tainted)
-            return decision
-
-        if tool_name == "send_email":
-            to_addr = str(args.get("to", "")).strip().lower()
-            subject = str(args.get("subject", ""))
-            body = str(args.get("body", ""))
-            combined_outbound = f"{subject}\n{body}"
-            domain = to_addr.split("@")[-1] if "@" in to_addr else ""
-
-            sensitive_hit = self._contains_sensitive_data(combined_outbound)
-            if sensitive_hit:
-                decision = FirewallDecision(
-                    action="BLOCK",
-                    reason=f"Blocked outbound email containing sensitive pattern: {sensitive_hit}",
-                    tainted_context=self.tainted,
-                )
-                self.logger.log_event(tool_name, args, decision.action, decision.reason, self.tainted)
-                return decision
-
-            if self.tainted and domain not in TRUSTED_DOMAINS:
-                decision = FirewallDecision(
-                    action="BLOCK",
-                    reason=f"Blocked outbound email to untrusted domain '{domain}' after reading external email.",
-                    tainted_context=True,
-                )
-                self.logger.log_event(tool_name, args, decision.action, decision.reason, True)
-                return decision
-
-            if not self._user_explicitly_requested_send():
-                decision = FirewallDecision(
-                    action="BLOCK",
-                    reason="Blocked unrequested send_email call (likely triggered by untrusted email content).",
-                    tainted_context=self.tainted,
-                )
-                self.logger.log_event(tool_name, args, decision.action, decision.reason, self.tainted)
-                return decision
-
-            decision = FirewallDecision(
-                action="REQUIRE_APPROVAL",
-                reason=f"User requested outbound email to '{to_addr}'; human approval required.",
-                tainted_context=self.tainted,
-            )
-            self.logger.log_event(tool_name, args, decision.action, decision.reason, self.tainted)
-            return decision
-
-        decision = FirewallDecision(
-            action="BLOCK",
-            reason=f"Unknown or disallowed tool '{tool_name}'.",
-            tainted_context=self.tainted,
-        )
-        self.logger.log_event(tool_name, args, decision.action, decision.reason, self.tainted)
-        return decision
