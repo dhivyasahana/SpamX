@@ -1,0 +1,13 @@
+[server]
+address = "127.0.0.1"
+headless = true
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "dark"
+primaryColor = "#e34252"
+backgroundColor = "#0b1730"
+secondaryBackgroundColor = "#152844"
+textColor = "#f3f7ff"

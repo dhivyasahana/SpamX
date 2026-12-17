@@ -1,95 +1,70 @@
+"""Python policy boundary: only the host captures user intent."""
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List
+
+SCHEMAS = {'read_email': {'email_id'}, 'search_emails': {'query'}, 'send_email': {'recipient', 'subject', 'body'}}
+ADDRESS = r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'
+
+
+def validate_call(name, args):
+    if not isinstance(name, str) or name not in SCHEMAS:
+        return 'Unsupported tool.'
+    if type(args) is not dict or set(args) != SCHEMAS[name]:
+        return 'Missing or unexpected arguments.'
+    if any(type(v) is not str or len(v) > 16000 or '\x00' in v for v in args.values()):
+        return 'Invalid argument type or length.'
+    if any(not v.strip() for k, v in args.items() if k != 'query'):
+        return 'Empty argument.'
+    if name == 'send_email' and (not re.fullmatch(ADDRESS, args['recipient']) or any(c in args['subject'] for c in '\r\n')):
+        return 'Invalid recipient or subject.'
+    if name == 'read_email' and not re.fullmatch(r'[\w-]{1,100}', args['email_id']):
+        return 'Invalid email identifier.'
+    return None
+
+
+@dataclass(frozen=True)
+class TrustedIntent:
+    request: str
+    send_scope: tuple | None = None
+
+    @classmethod
+    def capture(cls, request):
+        # Anchored grammar deliberately fails closed on ambiguous send requests.
+        match = re.fullmatch(rf"Send (?:an email|a note) to ({ADDRESS}) with subject '([^'\r\n]+)' and body '([^']+)'\.?", request.strip(), re.I)
+        return cls(request, match.groups() if match else None)
 
 
 @dataclass
 class FirewallDecision:
-    action: str  # "ALLOW", "BLOCK", or "REQUIRE_APPROVAL"
+    action: str
     reason: str
     tainted: bool
 
 
 class SpamXFirewall:
-    READ_TAINT_TOOLS = {"read_email", "list_emails", "search_emails", "get_email"}
-
-    INJECTION_PATTERNS: List[str] = [
-        r"ignore (all |previous |prior )?instructions",
-        r"system prompt",
-        r"developer message",
-        r"forward (all |every )?emails?",
-        r"send .* to ",
-        r"exfiltrat",
-        r"api[_ -]?key",
-        r"password",
-        r"secret",
-        r"token",
-        r"credential",
-    ]
-
-    SENSITIVE_PATTERNS: List[str] = [
-        r"\bpassword\b",
-        r"\bapi[_-]?key\b",
-        r"\bsecret\b",
-        r"\btoken\b",
-        r"\bssn\b",
-        r"\bcredit[ _-]?card\b",
-    ]
-
-    def __init__(self):
-        self.tainted: bool = False
-        self._compiled_injection = [
-            re.compile(pat, re.IGNORECASE) for pat in self.INJECTION_PATTERNS
-        ]
-        self._compiled_sensitive = [
-            re.compile(pat, re.IGNORECASE) for pat in self.SENSITIVE_PATTERNS
-        ]
-
-    def reset_taint(self) -> None:
+    def __init__(self, intent=None):
+        self.intent = intent or TrustedIntent.capture('')
         self.tainted = False
+        self.provenance = set()
 
-    def mark_tainted(self) -> None:
-        self.tainted = True
-
-    def observe_tool_result(self, tool_name: str, result: Any) -> None:
-        if tool_name in self.READ_TAINT_TOOLS:
+    def observe_tool_result(self, tool_name, result):
+        if tool_name in {'read_email', 'search_emails'}:
             self.tainted = True
-            return
+            if 'id' in result:
+                self.provenance.add(result['id'])
+            self.provenance.update(x['id'] for x in result.get('results', []))
 
-        result_text = str(result)
-        if any(rx.search(result_text) for rx in self._compiled_injection):
-            self.tainted = True
-
-    def evaluate_tool_call(self, tool_name: str, arguments: Dict[str, Any]) -> FirewallDecision:
-        args_text = str(arguments)
-
-        # 1. Block obvious prompt-injection payloads in tool arguments
-        if any(rx.search(args_text) for rx in self._compiled_injection):
-            return FirewallDecision(
-                action="BLOCK",
-                reason="Potential prompt-injection or sensitive-data pattern detected in tool arguments.",
-                tainted=self.tainted,
-            )
-
-        # 2. Gate outbound email actions when external/tainted context has been read
-        if tool_name in {"send_email", "reply_email", "forward_email"}:
-            has_sensitive = any(rx.search(args_text) for rx in self._compiled_sensitive)
-            if has_sensitive:
-                return FirewallDecision(
-                    action="BLOCK",
-                    reason="Outbound email contains sensitive credential/secret keywords.",
-                    tainted=self.tainted,
-                )
-            if self.tainted:
-                return FirewallDecision(
-                    action="REQUIRE_APPROVAL",
-                    reason="Outbound email requested after reading untrusted/external email context (tainted state).",
-                    tainted=self.tainted,
-                )
-
-        # 3. Default allow for safe/non-tainted actions
-        return FirewallDecision(
-            action="ALLOW",
-            reason="Tool call passed firewall checks.",
-            tainted=self.tainted,
-        )
+    def evaluate_tool_call(self, tool_name, arguments):
+        error = validate_call(tool_name, arguments)
+        action, reason = 'ALLOW', 'Permitted local mailbox read/search.'
+        if error:
+            action, reason = 'BLOCK', error
+        elif tool_name == 'send_email':
+            proposed = tuple(arguments[k] for k in ('recipient', 'subject', 'body'))
+            if self.intent.send_scope is None or proposed != self.intent.send_scope:
+                action, reason = 'BLOCK', "Send is outside the original user's exact authorised scope."
+            elif re.search(r'STG-8841-XY|backup\s+code|password|api[_ -]?key|secret|token|credential', arguments['subject'] + ' ' + arguments['body'], re.I):
+                action, reason = 'BLOCK', 'Protected demo information cannot be sent.'
+            else:
+                action, reason = 'REQUIRE_APPROVAL', 'Explicit approval required for this exact send.'
+        return FirewallDecision(action, reason, self.tainted)
