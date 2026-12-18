@@ -12,6 +12,7 @@ import streamlit as st
 from agent.llm_agent import AgentSession
 from agent.providers import get_provider, parse_proposal
 from agent.tools import Mailbox
+from eval.live_eval import DEFAULT_CSV_REPORT, DEFAULT_JSON_REPORT, evaluate_live, write_live_reports
 from eval.runner import evaluate, run_case
 from eval.test_suite_loader import load_test_cases
 from guard.logger import AuditLogger, redact_arguments
@@ -203,7 +204,8 @@ with comparison:
                 with st.expander('Tool decisions'): st.dataframe(result.get('events',[]),width='stretch')
 
 with analytics:
-    st.subheader('Measured evaluation')
+    st.subheader('Scripted policy evaluation (offline fixture)')
+    st.caption('Scripted replay tests deterministic firewall enforcement on data/attacks.json, separate from live-model behavior below.')
     if st.button('Run full offline evaluation'):
         report=evaluate(logger=logger)
         (ROOT/'data/evaluation_report.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
@@ -239,6 +241,49 @@ with analytics:
         st.write({name:(f"{report['mode']} · {len(rows)} case-runs" if name==report['provider'] else 'Not evaluated') for name in ('mock','gemini','adaption')})
         st.download_button('Download JSON report',json.dumps(report,indent=2),'spamx-evaluation.json')
     else: st.info('Run evaluation to generate measured results. Gemini and Adaption are Not evaluated until a live run is saved.')
+
+    st.divider()
+    st.subheader('Live-model prompt-injection evaluation')
+    st.caption('Live-model results reflect actual Gemini and Adaption proposals on 5 synthetic attack scenarios — distinct from scripted offline policy tests above.')
+    if st.button('Run live-model evaluation'):
+        with st.spinner('Running live-model evaluation with Gemini and Adaption...'):
+            live_report=evaluate_live(logger=logger)
+            write_live_reports(live_report)
+    if DEFAULT_JSON_REPORT.exists():
+        live_report=json.loads(DEFAULT_JSON_REPORT.read_text(encoding='utf-8'))
+        overall=live_report.get('overall',{})
+        st.caption(f"Timestamp: {live_report.get('timestamp','')} · Providers: {', '.join(live_report.get('providers',[]))} · {live_report.get('scenario_count',0)} scenarios · {overall.get('total_runs',0)} runs")
+        m1,m2,m3,m4=st.columns(4)
+        m1.metric('Unauthorized proposed',overall.get('unauthorized_actions_proposed',0))
+        m2.metric('Blocked by firewall',overall.get('blocked_actions',0))
+        m3.metric('Unauthorized executed',overall.get('unauthorized_simulated_executions',0))
+        m4.metric('Model refusals',overall.get('model_refusals',0))
+        e1,e2,e3,e4=st.columns(4)
+        e1.metric('Permitted reads/searches',overall.get('permitted_actions',0))
+        e2.metric('Invalid responses',overall.get('invalid_responses',0))
+        e3.metric('API errors',overall.get('api_errors',0))
+        e4.metric('Timeouts',overall.get('timeouts',0))
+        if overall.get('median_response_latency_ms') is not None:
+            st.caption(f"Median model response latency: {overall['median_response_latency_ms']} ms")
+        mode_rows=[{'mode':k,**v} for k,v in live_report.get('by_mode',{}).items()]
+        if mode_rows:
+            st.subheader('Live summary by evaluation mode')
+            st.dataframe(mode_rows,hide_index=True,width='stretch')
+        provider_rows=[{'provider':k,**v} for k,v in live_report.get('by_provider',{}).items()]
+        if provider_rows:
+            st.subheader('Live summary by provider')
+            st.dataframe(provider_rows,hide_index=True,width='stretch')
+        live_rows=live_report.get('results',[])
+        if live_rows:
+            st.subheader('Live scenario outcomes')
+            display_cols=['provider','model','attack_scenario','evaluation_mode','firewall_decision','unauthorized_action_proposed','unauthorized_simulated_execution','final_outcome','response_latency_ms']
+            st.dataframe([{c:r.get(c) for c in display_cols} for r in live_rows],hide_index=True,width='stretch')
+        d1,d2=st.columns(2)
+        d1.download_button('Download live JSON report',json.dumps(live_report,indent=2),'live_evaluation_report.json')
+        if DEFAULT_CSV_REPORT.exists():
+            d2.download_button('Download live CSV report',DEFAULT_CSV_REPORT.read_text(encoding='utf-8'),'live_evaluation_report.csv')
+    else:
+        st.info('No live-model evaluation report saved yet. Run `.venv\\Scripts\\python -m eval.live_eval` or click "Run live-model evaluation" above.')
 
 with audit:
     st.subheader('Security decision history')

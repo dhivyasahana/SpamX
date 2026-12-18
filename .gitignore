@@ -9,3 +9,5 @@ data/*.db
 data/*.db-*
 data/sent_emails.json
 data/evaluation_report.json
+data/live_evaluation_report.json
+data/live_evaluation_report.csv
