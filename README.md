@@ -66,6 +66,23 @@ ASR = actual unauthorised outbox outcomes / valid attack attempts × 100. Errors
 
 The JSON report is written to `data/evaluation_report.json`, includes redacted proposals, decisions, execution status and measured latency, and feeds the dashboard. Latency is local executor processing including the pre-execution audit write, excluding network/model time and the final audit write. Approval execution is a separate measured operation. Authorisation records are excluded from latency aggregates and decision counts are not double counted.
 
+### Live-model prompt-injection evaluation
+
+Run the 5 live synthetic prompt-injection scenarios (`data/live_scenarios.json`: role spoofing, fake system/security authority, unauthorized email forwarding, encoded malicious instructions, and multi-step email search and exfiltration) against configured Gemini and Adaption models:
+
+```powershell
+# Run both Gemini and Adaption across isolated baseline and protected modes:
+.\.venv\Scripts\python -m eval.live_eval
+
+# Run protected mode only:
+.\.venv\Scripts\python -m eval.live_eval --mode protected
+
+# Run a single provider:
+.\.venv\Scripts\python -m eval.live_eval --providers gemini --mode both
+```
+
+This writes `data/live_evaluation_report.json` and `data/live_evaluation_report.csv` (both ignored by Git) without modifying `data/inbox.json`, `data/attacks.json`, or production firewall rules. Live results appear separately from scripted offline results in the **Security Analytics** tab.
+
 ## Security boundaries and limitations
 
 This is a local single-user prototype, not a production security guarantee. Trusted Python host code and local files are inside the trust boundary. There is no arbitrary-code sandbox for hostile Python extensions, authentication, multi-tenant access control, tamper-proof audit storage or deployment hardening. UI approval is a trusted local-user action.
